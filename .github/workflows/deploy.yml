@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 30
     environment: production
     env:
-      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
       RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
       RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
@@ -32,7 +31,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for key in RAILWAY_TOKEN RAILWAY_PROJECT_ID RAILWAY_SERVICE_ID RAILWAY_ENVIRONMENT_ID REQUESTED_SHA; do
+          for key in RAILWAY_PROJECT_ID RAILWAY_SERVICE_ID RAILWAY_ENVIRONMENT_ID REQUESTED_SHA; do
             [ -n "${!key:-}" ] || { echo "::error::$key is missing"; exit 1; }
           done
           [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Exact SHA required"; exit 1; }
@@ -71,8 +70,11 @@ jobs:
         run: npm install -g @railway/cli
       - name: Deploy to specifically identified Railway service
         shell: bash
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
         run: |
           set -euo pipefail
+          [ -n "${RAILWAY_TOKEN:-}" ] || { echo "::error::RAILWAY_TOKEN is missing"; exit 1; }
           railway up --ci --project "$RAILWAY_PROJECT_ID" --environment "$RAILWAY_ENVIRONMENT_ID" --service "$RAILWAY_SERVICE_ID"
       - name: Verify identity and payment readiness (not certification)
         shell: bash
