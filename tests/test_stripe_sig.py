@@ -34,3 +34,21 @@ def test_stale_timestamp_aborts():
         assert False, "should have raised"
     except SignatureError as exc:
         assert "tolerance" in str(exc)
+
+
+def test_future_timestamp_aborts(monkeypatch):
+    """A correctly signed future-dated event must not bypass replay protection."""
+    import pytest
+    monkeypatch.setattr("app.stripe_sig.time.time", lambda: 2_000_000_000)
+    payload = "{}"
+    future = 2_000_000_301
+    with pytest.raises(SignatureError, match="tolerance"):
+        verify_header(payload, _header(payload, ts=future), SECRET)
+
+
+def test_timestamp_window_boundaries(monkeypatch):
+    """Valid signatures exactly at either edge of tolerance remain valid."""
+    monkeypatch.setattr("app.stripe_sig.time.time", lambda: 2_000_000_000)
+    payload = "{}"
+    for timestamp in (1_999_999_700, 2_000_000_300):
+        assert verify_header(payload, _header(payload, ts=timestamp), SECRET) == timestamp
