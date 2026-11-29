@@ -2,68 +2,22 @@ name: Integration Health Check
 
 on:
   schedule:
-    - cron: '0 */6 * * *'   # every 6 hours
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
-# Least privilege: the token gets nothing by default; each job asks only for what it needs.
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   health-check:
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install httpx fastapi
-
-      - name: Verify configured payments /health endpoint (fail closed)
+      - name: Run read-only probe regression tests
+        run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
+      - name: Verify exact garcar-payments service identity AND readiness (fail closed)
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
           GARCAR_PAYMENTS_URL: ${{ secrets.GARCAR_PAYMENTS_URL }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          SERVICE_URL="${APP_BASE_URL:-${GARCAR_PAYMENTS_URL:-}}"
-          if [ -z "$SERVICE_URL" ]; then
-            echo "::error::APP_BASE_URL and GARCAR_PAYMENTS_URL are unset; cannot verify deployment health."
-            exit 1
-          fi
-          case "$SERVICE_URL" in
-            https://*) ;;
-            *) echo "::error::Payments service URL must use HTTPS."; exit 1 ;;
-          esac
-          echo "Checking configured payments service health; no credentials or URL printed."
-          curl --silent --show-error --fail --max-time 15 --retry 2 --output /dev/null "${SERVICE_URL%/}/health"
-          echo "Verified HTTP 2xx from configured /health endpoint."
-
-
-      - name: Report connector configuration names (not integration readiness)
-        env:
-          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
-          HUBSPOT_TOKEN: ${{ secrets.HUBSPOT_TOKEN }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          DOCUSIGN_ACCESS_TOKEN: ${{ secrets.DOCUSIGN_ACCESS_TOKEN }}
-          HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
-          SHOPIFY_ADMIN_TOKEN: ${{ secrets.SHOPIFY_ADMIN_TOKEN }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          echo "Credential presence is not proof of a functional integration or successful payment."
-          [ -n "$STRIPE_SECRET_KEY" ]       && echo "✅ STRIPE_SECRET_KEY"       || echo "❌ STRIPE_SECRET_KEY missing"
-          [ -n "$HUBSPOT_TOKEN" ]           && echo "✅ HUBSPOT_TOKEN"           || echo "❌ HUBSPOT_TOKEN missing"
-          [ -n "$SUPABASE_URL" ]            && echo "✅ SUPABASE_URL"            || echo "❌ SUPABASE_URL missing"
-          [ -n "$LINEAR_API_KEY" ]          && echo "✅ LINEAR_API_KEY"          || echo "❌ LINEAR_API_KEY missing"
-          [ -n "$NOTION_TOKEN" ]            && echo "✅ NOTION_TOKEN"            || echo "❌ NOTION_TOKEN missing"
-          [ -n "$DOCUSIGN_ACCESS_TOKEN" ]  && echo "✅ DOCUSIGN_ACCESS_TOKEN"  || echo "❌ DOCUSIGN_ACCESS_TOKEN missing"
-          [ -n "$HUNTER_API_KEY" ]          && echo "✅ HUNTER_API_KEY"          || echo "❌ HUNTER_API_KEY missing"
-          [ -n "$SHOPIFY_ADMIN_TOKEN" ]     && echo "✅ SHOPIFY_ADMIN_TOKEN"     || echo "❌ SHOPIFY_ADMIN_TOKEN missing"
-          [ -n "$HF_TOKEN" ]               && echo "✅ HF_TOKEN"               || echo "❌ HF_TOKEN missing"
+        run: python3 scripts/payments_release_probe.py

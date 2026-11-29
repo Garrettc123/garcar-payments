@@ -1,41 +1,25 @@
-# .github/workflows/garcar-pipeline.yml
-# garcar-payments — ATLAS validation + notify (runs alongside deploy.yml)
-name: Garcar Pipeline
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: Target environment
-        default: production
-        type: choice
-        options: [production, staging, preview]
+# The prior workflow referenced a nonexistent garcar-control-plane reusable
+# garcar-deploy.yml and provided an empty Railway service id. It could never
+# prove a production release. This is a MANUAL read-only post-deploy check.
+# The real approved deployment remains .github/workflows/deploy.yml.
+name: Garcar Payments Post-Deploy Readiness (Manual)
 
-# Least privilege: the token gets nothing by default; each job asks only for what it needs.
-permissions: {}
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  pipeline:
-    # First-party reusable workflow (Garrettc123/garcar-control-plane@main) is left on @main on purpose.
-    permissions:
-      contents: read
-    uses: Garrettc123/garcar-control-plane/.github/workflows/garcar-deploy.yml@main
-    with:
-      service_name: garcar-payments
-      environment: ${{ github.event.inputs.environment || 'production' }}
-      railway_service_id: ""
-      deploy_edge_function: ""
-      run_schema_migration: false
-      notify_atlas: true
-    secrets:
-      RAILWAY_TOKEN:         ${{ secrets.RAILWAY_TOKEN }}
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_PROJECT_ID:   ${{ secrets.SUPABASE_PROJECT_ID }}
-      SUPABASE_DB_URL:       ${{ secrets.SUPABASE_DB_URL }}
-      ATLAS_INGEST_URL:      ${{ secrets.ATLAS_INGEST_URL }}
-      ATLAS_API_KEY:         ${{ secrets.ATLAS_API_KEY }}
-      ECR_REGISTRY:          ${{ secrets.ECR_REGISTRY }}
-      AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_REGION:            ${{ secrets.AWS_REGION }}
+  readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify probe contract
+        run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
+      - name: Inspect explicitly configured production application (no deployment)
+        env:
+          GARCAR_PAYMENTS_URL: ${{ secrets.GARCAR_PAYMENTS_URL }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: python3 scripts/payments_release_probe.py
