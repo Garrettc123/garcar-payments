@@ -55,7 +55,8 @@ class PaymentsReleaseProbeTests(unittest.TestCase):
         def fake_urlopen(req, timeout=12):
             if req.full_url.endswith("/health"):
                 return FakeResponse({"service": "garcar-payments", "status": "ok"})
-            return FakeResponse({"service": "garcar-payments", "ready": True})
+            return FakeResponse({"service": "garcar-payments", "ready": True,
+                                 "environment": "production", "database_backend": "postgresql"})
         with patch.object(probe.urllib.request, "urlopen", side_effect=fake_urlopen):
             probe.verify("https://example.com")
 
@@ -63,6 +64,17 @@ class PaymentsReleaseProbeTests(unittest.TestCase):
         with patch.object(probe.urllib.request, "urlopen", return_value=FakeResponse(
                 {"service": "garcar-payments", "edge": True, "status": "ok"})):
             with self.assertRaisesRegex(probe.PreflightError, "not ready"):
+                probe.verify("https://example.com")
+
+
+    def test_ready_environment_and_database_backend_are_required(self):
+        def fake_urlopen(req, timeout=12):
+            if req.full_url.endswith("/health"):
+                return FakeResponse({"service": "garcar-payments", "status": "ok"})
+            return FakeResponse({"service": "garcar-payments", "ready": True,
+                                 "environment": "development", "database_backend": "sqlite"})
+        with patch.object(probe.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaisesRegex(probe.PreflightError, "production"):
                 probe.verify("https://example.com")
 
 
