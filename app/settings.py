@@ -46,12 +46,14 @@ class Settings(BaseSettings):
 
     def validate_for_production(self) -> list[str]:
         required = [
-            ("STRIPE_SECRET_KEY", self.stripe_secret_key),
+            ("STRIPE_SECRET_KEY", self.stripe_secret_key if self.stripe_secret_key.startswith(("sk_live_", "rk_live_")) else ""),
             ("STRIPE_WEBHOOK_SECRET", self.stripe_webhook_secret),
             ("DOWNLOAD_SIGNING_SECRET", self.download_signing_secret),
             ("APP_BASE_URL", self.app_base_url if self.app_base_url.startswith("https://") else ""),
             ("SUPABASE_URL", self.supabase_url),
             ("SUPABASE_SERVICE_KEY", self.supabase_service_key),
+            ("DATABASE_URL", self.database_url if self.database_url.startswith(("postgresql://", "postgresql+psycopg://", "postgres://")) else ""),
+            ("CORS_ALLOW_ORIGINS", self.cors_allow_origins if self.cors_allow_origins and "*" not in self.cors_allow_origins else ""),
         ]
         missing = [name for name, value in required if not value]
         for name, value in {
