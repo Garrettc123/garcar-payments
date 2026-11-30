@@ -41,6 +41,12 @@ def test_current_queue_declares_retry_and_dlq():
                    for x in validate({**current, "d1_databases": VALID["d1_databases"]}))
 
 
+def test_real_cloudflare_uuid_database_id_is_accepted():
+    config = copy.deepcopy(VALID)
+    config["d1_databases"][0]["database_id"] = "01234567-89ab-cdef-0123-456789abcdef"
+    assert validate(config) == []
+
+
 def test_placeholder_database_id_fails_closed():
     conf = copy.deepcopy(VALID)
     conf["d1_databases"][0]["database_id"] = "PASTE_REAL_ID_HERE"
