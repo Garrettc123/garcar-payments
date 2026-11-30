@@ -23,6 +23,21 @@ from app.email_adapter import FakeEmailAdapter as TestEmailAdapter, set_email_ad
 
 # ── Settings: production validation ─────────────────────────────────────────
 
+def test_production_startup_refuses_incomplete_configuration():
+    from app.settings import assert_production_ready
+    with patch("app.settings.get_settings", return_value=Settings(
+            environment="production", stripe_secret_key="")):
+        with pytest.raises(RuntimeError, match="Production configuration incomplete"):
+            assert_production_ready()
+
+
+def test_development_startup_allows_missing_production_integrations():
+    from app.settings import assert_production_ready
+    with patch("app.settings.get_settings", return_value=Settings(
+            environment="development", stripe_secret_key="")):
+        assert_production_ready()
+
+
 def test_settings_production_rejects_missing_stripe_key():
     """Production startup must fail when STRIPE_SECRET_KEY is absent."""
     s = Settings(

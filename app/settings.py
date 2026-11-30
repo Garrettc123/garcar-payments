@@ -1,7 +1,6 @@
 """Typed runtime settings for garcar-payments."""
 from __future__ import annotations
 
-import sys
 from functools import lru_cache
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -85,10 +84,14 @@ def get_settings() -> Settings:
 
 
 def assert_production_ready() -> None:
+    """Fail closed before production API or worker startup; log names, never values."""
     settings = get_settings()
+    if not settings.is_production():
+        return
+
     missing = settings.validate_for_production()
-    if missing and settings.is_production():
-        print("[WARN] Production startup continuing despite missing secrets:\n" + "\n".join(f"  - {m}" for m in missing), file=sys.stderr)
-        # Do not sys.exit — webhook must stay reachable and return 503 when secret absent.
-    for name in missing:
-        print(f"[WARN] Missing secret '{name}' — required in production.")
+    if missing:
+        raise RuntimeError(
+            "Production configuration incomplete; refusing startup "
+            f"({len(missing)} missing): {', '.join(missing)}"
+        )
