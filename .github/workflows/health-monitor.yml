@@ -5,22 +5,20 @@ on:
     - cron: "*/30 * * * *"
   workflow_dispatch:
 
-# Least privilege: the token gets nothing by default; each job asks only for what it needs.
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   ping:
-    permissions: {}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Health check
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run read-only probe regression tests
+        run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
+      - name: Verify production payment service identity and readiness (fail closed)
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
-        run: |
-          if [ -z "$APP_BASE_URL" ]; then
-            echo "⚠️  APP_BASE_URL not configured — skipping health check"
-            exit 0
-          fi
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$APP_BASE_URL/health")
-          echo "HTTP $STATUS"
-          [ "$STATUS" = "200" ] && echo "✅ Service healthy" || (echo "❌ Service down" && exit 1)
+        run: python3 scripts/payments_release_probe.py
