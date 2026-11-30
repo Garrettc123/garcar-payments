@@ -75,34 +75,39 @@ async def notify_slack(message: str) -> None:
 # can be overridden per-environment without editing code.
 def _build_offer_catalog() -> dict[str, dict[str, Optional[str]]]:
     s = get_settings()
+
+    def configured_price(configured: str, development_default: str) -> str:
+        # Never silently sell a developer fallback price in a production runtime.
+        return configured or (development_default if not s.is_production() else "")
+
     return {
         "audit": {
             "name": "Operational Audit",
-            "price_id": s.stripe_price_audit or "price_1TGmo7FKGbk21LK5szrPJkRl",
+            "price_id": configured_price(s.stripe_price_audit, "price_1TGmo7FKGbk21LK5szrPJkRl"),
             "mode": "payment",
             "description": "$197 lead-leak / missed-call operational audit",
         },
         "dealdesk": {
             "name": "AI Deal Desk Setup",
-            "price_id": s.stripe_price_dealdesk or "price_1T6lv3FKGbk21LK5J6HCIw2E",
+            "price_id": configured_price(s.stripe_price_dealdesk, "price_1T6lv3FKGbk21LK5J6HCIw2E"),
             "mode": "payment",
             "description": "$497 AI call-handling + CRM setup package",
         },
         "starter": {
             "name": "Starter Automation Subscription",
-            "price_id": s.stripe_price_starter or "price_1TlkwBFKGbk21LK5ZrbIlV6t",
+            "price_id": configured_price(s.stripe_price_starter, "price_1TlkwBFKGbk21LK5ZrbIlV6t"),
             "mode": "subscription",
             "description": "Starter recurring automation plan",
         },
         "pro": {
             "name": "Pro Automation Subscription",
-            "price_id": s.stripe_price_pro or "price_1TlkwBFKGbk21LK5egwCuCru",
+            "price_id": configured_price(s.stripe_price_pro, "price_1TlkwBFKGbk21LK5egwCuCru"),
             "mode": "subscription",
             "description": "Professional recurring automation plan",
         },
         "agency": {
             "name": "Agency Automation Subscription",
-            "price_id": s.stripe_price_agency or "price_1TIeAJFKGbk21LK5emYRdFRm",
+            "price_id": configured_price(s.stripe_price_agency, "price_1TIeAJFKGbk21LK5emYRdFRm"),
             "mode": "subscription",
             "description": "Agency / managed automation recurring plan",
         },
@@ -250,18 +255,27 @@ def readyz():
 
     if not s.stripe_secret_key:
         issues.append("STRIPE_SECRET_KEY not set")
-
+    if s.is_production():
+        # Readiness must not be inferred from a liveness response or local SQLite.
+        issues.extend(s.validate_for_production())
+        from app.db import engine
+        if engine.url.get_backend_name() != "postgresql":
+            issues.append("DATABASE_URL does not use running PostgreSQL engine")
     try:
-        db = SessionLocal()
-        db.execute(__import__("sqlalchemy").text("SELECT 1"))
-        db.close()
+        with SessionLocal() as db:
+            db.execute(__import__("sqlalchemy").text("SELECT 1"))
     except Exception as exc:
         issues.append(f"DB unreachable: {type(exc).__name__}")
 
     if issues:
-        raise HTTPException(status_code=503, detail={"ready": False, "issues": issues})
+        # Do not disclose infrastructure configuration details to unauthenticated callers.
+        logger.warning('"payments_readiness_blocked | missing_or_unready_count=%d"', len(issues))
+        raise HTTPException(status_code=503, detail={"ready": False})
 
-    return {"ready": True, "service": "garcar-payments"}
+    from app.db import engine
+    return {"ready": True, "service": "garcar-payments",
+            "environment": "production" if s.is_production() else s.environment.lower(),
+            "database_backend": engine.url.get_backend_name()}
 
 
 @app.get("/health")
@@ -306,6 +320,11 @@ async def create_checkout_session(
 
     if not checkout.email or "@" not in checkout.email:
         raise HTTPException(status_code=400, detail="A valid email is required")
+
+    # A partially configured production runtime must not initiate chargeable sessions.
+    settings = get_settings()
+    if settings.is_production() and settings.validate_for_production():
+        raise HTTPException(status_code=503, detail="Production checkout is not ready")
 
     # Product allow-list gate
     offer = OFFER_CATALOG.get(checkout.plan)
