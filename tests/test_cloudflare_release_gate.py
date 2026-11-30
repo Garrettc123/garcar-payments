@@ -26,10 +26,19 @@ def test_valid_static_configuration_passes_without_provider_calls():
     assert validate(copy.deepcopy(VALID)) == []
 
 
-def test_current_unbound_d1_configuration_blocks_live_deploy():
+def test_unbound_d1_configuration_blocks_live_deploy():
+    config = copy.deepcopy(VALID)
+    config["d1_databases"] = []
+    assert any("D1 DB binding" in reason for reason in validate(config))
+
+
+def test_current_queue_declares_retry_and_dlq():
     with CONFIG.open("rb") as stream:
         current = tomllib.load(stream)
-    assert any("D1 DB binding" in reason for reason in validate(current))
+    # Do not make CI depend on the current D1 rollout state. After an
+    # approved binding is configured, this regression must remain green.
+    assert not any("producer" in x or "DLQ" in x or "retries" in x
+                   for x in validate({**current, "d1_databases": VALID["d1_databases"]}))
 
 
 def test_placeholder_database_id_fails_closed():
