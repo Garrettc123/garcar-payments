@@ -70,8 +70,10 @@ def verify(raw_origin: str) -> None:
     if health.get("service") != SERVICE or health.get("status") != "ok":
         raise PreflightError("unexpected payment service identity or health")
     ready = _get_json(origin + "/readyz")
-    if (ready.get("service") != SERVICE or ready.get("ready") is not True):
-        raise PreflightError("payment service not ready")
+    if (ready.get("service") != SERVICE or ready.get("ready") is not True
+            or ready.get("environment") != "production"
+            or ready.get("database_backend") != "postgresql"):
+        raise PreflightError("production payment service not ready")
 
 
 def main() -> int:
