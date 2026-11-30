@@ -68,6 +68,8 @@ def test_settings_production_passes_when_all_secrets_set():
         supabase_url="https://example.supabase.co",
         supabase_service_key="service-key-test",
         environment="production",
+        database_url="postgresql+psycopg://user:pass@postgres/db",
+        cors_allow_origins="https://example.com",
     )
     assert s.validate_for_production() == []
 
@@ -224,3 +226,54 @@ def test_download_endpoint_rejects_expired(client):
         assert resp.status_code == 403
     finally:
         _dl._signing_secret = orig
+
+
+
+def test_production_readiness_rejects_missing_required_config():
+    from app.main import app
+    from fastapi.testclient import TestClient
+    from app.settings import Settings
+    with patch("app.main.get_settings", return_value=Settings(
+            environment="production", stripe_secret_key="sk_live_dummy")):
+        with TestClient(app) as client:
+            response = client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json()["detail"] == {"ready": False}
+    assert "STRIPE" not in str(response.json())  # no public configuration disclosure
+
+
+def test_production_checkout_does_not_charge_when_unready():
+    from app.main import app
+    from fastapi.testclient import TestClient
+    from app.settings import Settings
+    with patch("app.main.get_settings", return_value=Settings(
+            environment="production", stripe_secret_key="sk_live_dummy")):
+        with patch("stripe.checkout.Session.create") as call:
+            with TestClient(app) as client:
+                response = client.post("/create-checkout-session", json={
+                    "plan": "audit", "email": "buyer@example.com"})
+            call.assert_not_called()
+    assert response.status_code == 503
+
+
+def test_production_catalog_disallows_baked_in_development_prices():
+    from app.main import _build_offer_catalog
+    with patch("app.main.get_settings", return_value=Settings(
+            environment="production", stripe_secret_key="sk_live_dummy",
+            stripe_price_audit="", stripe_price_dealdesk="")):
+        catalog = _build_offer_catalog()
+    assert catalog["audit"]["price_id"] == ""
+    assert catalog["dealdesk"]["price_id"] == ""
+
+
+def test_production_rejects_sqlite_and_wildcard_cors():
+    s = Settings(environment="production", stripe_secret_key="sk_live_dummy",
+                 database_url="sqlite:///./local.db", cors_allow_origins="*")
+    missing = s.validate_for_production()
+    assert "DATABASE_URL" in missing
+    assert "CORS_ALLOW_ORIGINS" in missing
+
+
+def test_production_rejects_test_mode_key():
+    s = Settings(environment="production", stripe_secret_key="sk_test_dummy")
+    assert "STRIPE_SECRET_KEY" in s.validate_for_production()
