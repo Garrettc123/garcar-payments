@@ -22,26 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Verify configured HTTPS health endpoint
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify exact production payments service identity AND readiness
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${APP_BASE_URL:-}" ]; then
-            echo "::error::APP_BASE_URL is missing; production service not verified."
-            exit 1
-          fi
-          case "$APP_BASE_URL" in
-            https://*) ;;
-            *) echo "::error::APP_BASE_URL must use HTTPS."; exit 1 ;;
-          esac
-          echo "Checking configured service /health without printing its URL."
-          curl --fail --silent --show-error --max-time 15 --output /dev/null "${APP_BASE_URL%/}/health"
-          echo "Read-only HTTPS health request returned success (not payment readiness)."
+        run: python3 scripts/payments_release_probe.py
 
   test-fixture:
     name: Manual Stripe test-mode fixture only
+    needs: health-only
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
