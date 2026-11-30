@@ -375,6 +375,11 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
     if not secret:
         logger.error('"webhook_not_configured | STRIPE_WEBHOOK_SECRET is not set"')
         raise HTTPException(status_code=503, detail="Webhook not configured")
+    # Do not accept a paid event into non-durable/partially configured production
+    # persistence, even when its Stripe signature would otherwise verify.
+    configuration = get_settings()
+    if getattr(configuration, "is_production", lambda: False)() and configuration.validate_for_production():
+        raise HTTPException(status_code=503, detail="Production fulfillment is not ready")
     if not sig:
         raise HTTPException(status_code=400, detail="Missing Stripe-Signature header")
     # Verify with the repo's stdlib verifier (same Stripe v1 scheme as the edge worker).

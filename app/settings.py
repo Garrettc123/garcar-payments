@@ -54,6 +54,17 @@ class Settings(BaseSettings):
             ("SUPABASE_SERVICE_KEY", self.supabase_service_key),
             ("DATABASE_URL", self.database_url if self.database_url.startswith(("postgresql://", "postgresql+psycopg://", "postgres://")) else ""),
             ("CORS_ALLOW_ORIGINS", self.cors_allow_origins if self.cors_allow_origins and "*" not in self.cors_allow_origins else ""),
+            # This service promises complete CRM → entitlement → onboarding → audit
+            # → download-email fulfillment. All providers must be configured first.
+            ("HUBSPOT_ACCESS_TOKEN", self.hubspot_access_token),
+            ("ASANA_ACCESS_TOKEN", self.asana_access_token),
+            ("ASANA_WORKSPACE_GID", self.asana_workspace_gid),
+            ("NOTION_TOKEN", self.notion_token),
+            ("NOTION_REVENUE_DB_ID", self.notion_revenue_db_id),
+            ("RESEND_API_KEY", self.resend_api_key),
+            ("EMAIL_FROM", self.email_from if "@" in self.email_from else ""),
+            ("LINEAR_API_KEY", self.linear_api_key),
+            ("LINEAR_TEAM_ID", self.linear_team_id),
         ]
         missing = [name for name, value in required if not value]
         for name, value in {
