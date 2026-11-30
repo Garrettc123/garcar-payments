@@ -400,8 +400,11 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
     if is_new_event:
         await _handle_subscription_event(event_type, obj)
 
-    # Enqueue fulfillment job for paid checkout sessions
-    if event_type == "checkout.session.completed":
+    # checkout.session.completed may be UNPAID for delayed methods.
+    # Only a verified paid Checkout Session is eligible for fulfillment.
+    if event_type in (
+        "checkout.session.completed", "checkout.session.async_payment_succeeded"
+    ):
         _enqueue_fulfillment(event, obj)
 
     _append_gc_ledger(event, obj)
@@ -517,9 +520,13 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
     metadata = obj.get("metadata") or {}
     plan = metadata.get("garcar_plan", "")
 
-    # Product allow-list gate before enqueueing
-    if plan and plan not in OFFER_CATALOG:
-        logger.warning('"fulfillment_unknown_plan | plan=%s | event_id=%s"', plan, event_id)
+    # Payment Links and async Checkout events require payment_status=paid
+    # before fulfillment. Unknown or missing SKU metadata is review-only.
+    if obj.get("payment_status") != "paid":
+        logger.info('"fulfillment_not_paid | event_id=%s"', event_id)
+        return
+    if not isinstance(plan, str) or plan not in OFFER_CATALOG:
+        logger.warning('"fulfillment_unknown_plan | event_id=%s"', event_id)
         return
 
     customer_email = (
@@ -528,6 +535,10 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
         or ""
     )
     checkout_session_id = obj.get("id", "")
+    if (not isinstance(customer_email, str) or not customer_email.strip()
+            or not isinstance(checkout_session_id, str) or not checkout_session_id):
+        logger.warning('"fulfillment_missing_intake | event_id=%s"', event_id)
+        return
 
     db = SessionLocal()
     try:
