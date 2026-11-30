@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db import DownloadEntitlement, FulfillmentJob, IntegrationAction, JOB_STATUS_DEAD, JOB_STATUS_DONE, JOB_STATUS_FAILED, JOB_STATUS_PENDING, JOB_STATUS_PROCESSING, SessionLocal
 from app.download import build_signed_download_url
+from app.settings import get_settings
 from app.email_adapter import get_email_adapter
 from app.integrations import HubSpotContact, asana_create_onboarding, hubspot_find_contact, hubspot_link_contact, linear_create_incident, notion_log_event, supabase_upsert_entitlement
 
@@ -184,6 +185,12 @@ def process_job(db: Session, job: FulfillmentJob) -> None:
 
 
 def run_once(max_jobs: int = 25) -> int:
+    settings = get_settings()
+    if settings.is_production() and settings.validate_for_production():
+        # Do not claim or mutate queued jobs when any required provider or
+        # durable persistence configuration is absent.
+        logger.warning("fulfillment_worker_paused: production configuration incomplete")
+        return 0
     db = SessionLocal()
     count = 0
     try:
