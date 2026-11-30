@@ -18,6 +18,6 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
       - name: Verify exact garcar-payments service identity AND readiness (fail closed)
         env:
-          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
-          GARCAR_PAYMENTS_URL: ${{ secrets.GARCAR_PAYMENTS_URL }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL || vars.APP_BASE_URL }}
+          GARCAR_PAYMENTS_URL: ${{ secrets.GARCAR_PAYMENTS_URL || vars.GARCAR_PAYMENTS_URL }}
         run: python3 scripts/payments_release_probe.py

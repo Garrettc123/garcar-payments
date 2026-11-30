@@ -20,5 +20,5 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
       - name: Verify production payment service identity and readiness (fail closed)
         env:
-          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL || vars.APP_BASE_URL }}
         run: python3 scripts/payments_release_probe.py
