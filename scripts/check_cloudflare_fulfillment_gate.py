@@ -21,7 +21,7 @@ def validate(config: dict) -> list[str]:
         if db.get("binding") == "DB"
         and db.get("database_name") == "garcar-payments-db"
         and isinstance(db.get("database_id"), str)
-        and re.fullmatch(r"[0-9a-fA-F]{32}", db["database_id"])
+        and re.fullmatch(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})", db["database_id"])
     ]
     if len(configured_db) != 1:
         errors.append(
