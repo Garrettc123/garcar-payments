@@ -235,8 +235,7 @@ def test_production_readiness_rejects_missing_required_config():
     from app.settings import Settings
     with patch("app.main.get_settings", return_value=Settings(
             environment="production", stripe_secret_key="sk_live_dummy")):
-        with TestClient(app) as client:
-            response = client.get("/readyz")
+        response = TestClient(app).get("/readyz")
     assert response.status_code == 503
     assert response.json()["detail"] == {"ready": False}
     assert "STRIPE" not in str(response.json())  # no public configuration disclosure
@@ -249,9 +248,8 @@ def test_production_checkout_does_not_charge_when_unready():
     with patch("app.main.get_settings", return_value=Settings(
             environment="production", stripe_secret_key="sk_live_dummy")):
         with patch("stripe.checkout.Session.create") as call:
-            with TestClient(app) as client:
-                response = client.post("/create-checkout-session", json={
-                    "plan": "audit", "email": "buyer@example.com"})
+            response = TestClient(app).post("/create-checkout-session", json={
+                "plan": "audit", "email": "buyer@example.com"})
             call.assert_not_called()
     assert response.status_code == 503
 
