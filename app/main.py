@@ -34,6 +34,7 @@ from app.settings import get_settings, assert_production_ready
 from app.download import verify_download_token
 from app.api_key_auth import require_admin_key
 from app.stripe_sig import SignatureError, parse_verified_event
+from app.payment_security import live_paid_checkout
 
 # ── Structured logging ───────────────────────────────────────────────────────
 logging.basicConfig(
@@ -394,9 +395,17 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         logger.warning('"webhook_parse_error"')
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
 
-    event_id = event.get("id", "unknown")
-    event_type = event.get("type", "unknown")
-    obj = event.get("data", {}).get("object", {})
+    event_id = event.get("id")
+    event_type = event.get("type")
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(event_id, str) or not event_id or not isinstance(event_type, str) or not event_type or not isinstance(obj, dict):
+        raise HTTPException(status_code=400, detail="Invalid event structure")
+    production = getattr(configuration, "is_production", lambda: False)()
+    if production and event.get("livemode") is not True:
+        raise HTTPException(status_code=400, detail="Live event required")
+    checkout_event = event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+    checkout_eligible = not production or live_paid_checkout(obj)
 
     # Idempotent event recording
     is_new_event = True
@@ -425,8 +434,11 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         await _handle_subscription_event(event_type, obj)
 
     # Enqueue fulfillment job for paid checkout sessions
-    if event_type == "checkout.session.completed":
+    if checkout_event and checkout_eligible:
         _enqueue_fulfillment(event, obj)
+
+    if not is_new_event or (checkout_event and not checkout_eligible):
+        return {"received": True, "event_type": event_type}
 
     _append_gc_ledger(event, obj)
 
