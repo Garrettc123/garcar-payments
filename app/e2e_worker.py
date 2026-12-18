@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db import DownloadEntitlement, FulfillmentJob, IntegrationAction, JOB_STATUS_DEAD, JOB_STATUS_DONE, JOB_STATUS_FAILED, JOB_STATUS_PENDING, JOB_STATUS_PROCESSING, SessionLocal
 from app.download import build_signed_download_url
+from app.paid_delivery import asset_catalog, verified_asset_bytes, verified_paid_receipt
 from app.settings import get_settings
 from app.email_adapter import get_email_adapter
 from app.integrations import HubSpotContact, asana_create_onboarding, hubspot_find_contact, hubspot_link_contact, linear_create_incident, notion_log_event, supabase_upsert_entitlement
@@ -93,15 +94,24 @@ def _stage(db: Session, job: FulfillmentJob, name: str, fn):
 def process_job(db: Session, job: FulfillmentJob) -> None:
     stage = "stripe_verification"
     try:
-        session = stripe.checkout.Session.retrieve(job.checkout_session_id)
-        if session.payment_status not in ("paid", "no_payment_required"):
-            raise ValueError(f"payment_status={session.payment_status!r} is not paid")
-        customer_id = session.get("customer") or ""
-        email = ((session.get("customer_details") or {}).get("email") or session.get("customer_email") or job.customer_email or "").strip().lower()
-        if not customer_id or not email:
-            raise ValueError("Stripe checkout is missing customer ID or email")
-        if job.plan not in _catalog():
-            raise ValueError(f"Unknown plan: {job.plan!r}")
+        # Enforce payment, exact Stripe SKU and private asset readiness
+        # before any CRM, entitlement, onboarding or email side effects.
+        catalog = _catalog()
+        offer = catalog.get(job.plan)
+        manifest = asset_catalog()
+        if not offer or offer.get("mode") != "payment" or job.plan not in manifest:
+            raise ValueError("No authorized paid digital asset for this job")
+        verified_asset_bytes(job.plan, manifest)
+        receipt = verified_paid_receipt(
+            stripe, job.checkout_session_id, offer["price_id"],
+            job.customer_email or "",
+            payment_link_id=manifest[job.plan]["payment_link_id"],
+            require_live=get_settings().is_production(),
+        )
+        customer_id = receipt["customer_id"]
+        email = receipt["email"]
+        if not customer_id:
+            raise ValueError("Paid Checkout Session is missing its customer ID")
         job.stripe_customer_id = customer_id
         job.customer_email = email
         db.commit()

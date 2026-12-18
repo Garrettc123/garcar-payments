@@ -34,6 +34,8 @@ from app.db import (
     SessionLocal,
 )
 from app.download import build_signed_download_url
+from app.paid_delivery import asset_catalog, verified_asset_bytes, verified_paid_receipt
+from app.settings import get_settings
 from app.email_adapter import get_email_adapter
 
 logger = logging.getLogger("garcar.worker")
@@ -66,17 +68,20 @@ def process_one(db: Session, job: FulfillmentJob) -> None:
     db.commit()
 
     try:
-        # ── 1. Verify payment with Stripe ────────────────────────────────
-        session = stripe.checkout.Session.retrieve(job.checkout_session_id)
-        if session.payment_status not in ("paid", "no_payment_required"):
-            raise ValueError(
-                f"Session {job.checkout_session_id} payment_status={session.payment_status!r} — not paid"
-            )
-
-        # ── 2. Verify plan is in the product allow-list ──────────────────
+        # Only verified, configured, private digital SKUs may produce
+        # download entitlements. Services require a separately scoped handoff.
         catalog = _get_offer_catalog()
-        if job.plan not in catalog:
-            raise ValueError(f"Plan {job.plan!r} is not in the product allow-list")
+        offer = catalog.get(job.plan)
+        manifest = asset_catalog()
+        if not offer or offer.get("mode") != "payment" or job.plan not in manifest:
+            raise ValueError("No authorized paid digital asset for this job")
+        verified_asset_bytes(job.plan, manifest)
+        verified_paid_receipt(
+            stripe, job.checkout_session_id, offer["price_id"],
+            job.customer_email or "",
+            payment_link_id=manifest[job.plan]["payment_link_id"],
+            require_live=get_settings().is_production(),
+        )
 
         # ── 3. Record entitlement (idempotent) ────────────────────────────
         try:
