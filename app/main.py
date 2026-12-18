@@ -591,15 +591,21 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
             payment_link_id=offer.get("payment_link_id"),
             require_live=get_settings().is_production(),
         )
-        if offer.get("payment_link_id"):
-            # Never enqueue a customer email for a missing/corrupt asset.
-            verified_asset_bytes(plan, asset_catalog())
     except ValueError:
         logger.warning('"fulfillment_withheld_provider_or_asset_mismatch"')
         return
     except Exception as exc:
         logger.warning('"fulfillment_provider_read_unavailable | %s"', type(exc).__name__)
         raise HTTPException(status_code=503, detail="Payment verification unavailable") from exc
+
+    if offer.get("payment_link_id"):
+        try:
+            # Missing/corrupt private files must not be acknowledged as
+            # fulfilled; Stripe may retry the signed webhook after repair.
+            verified_asset_bytes(plan, asset_catalog())
+        except (OSError, ValueError) as exc:
+            logger.warning('"fulfillment_private_asset_unavailable | %s"', type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Private digital asset unavailable") from exc
 
     db = SessionLocal()
     try:
