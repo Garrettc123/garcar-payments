@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 import httpx
 import stripe
-from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Query, Depends
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Query, Depends, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
@@ -32,6 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db import SessionLocal, BillingEvent, FulfillmentJob, DownloadEntitlement, Subscription, init_db
 from app.settings import get_settings, assert_production_ready
 from app.download import verify_download_token
+from app.paid_delivery import asset_catalog, verified_asset_bytes, verified_paid_receipt
 from app.api_key_auth import require_admin_key
 from app.stripe_sig import SignatureError, parse_verified_event
 
@@ -80,7 +81,7 @@ def _build_offer_catalog() -> dict[str, dict[str, Optional[str]]]:
         # Never silently sell a developer fallback price in a production runtime.
         return configured or (development_default if not s.is_production() else "")
 
-    return {
+    catalog = {
         "audit": {
             "name": "Operational Audit",
             "price_id": configured_price(s.stripe_price_audit, "price_1TGmo7FKGbk21LK5szrPJkRl"),
@@ -112,6 +113,19 @@ def _build_offer_catalog() -> dict[str, dict[str, Optional[str]]]:
             "description": "Agency / managed automation recurring plan",
         },
     }
+    # No digital SKU exists until its exact Price, Payment Link and private
+    # archive digest are declared. Missing manifest is intentionally empty.
+    for plan, asset in asset_catalog().items():
+        if plan in catalog:
+            raise ValueError("Conflicting digital product plan")
+        catalog[plan] = {
+            "name": asset["name"],
+            "price_id": asset["price_id"],
+            "payment_link_id": asset["payment_link_id"],
+            "mode": "payment",
+            "description": "Private paid digital ZIP",
+        }
+    return catalog
 
 
 # Populated at startup
@@ -425,7 +439,7 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         await _handle_subscription_event(event_type, obj)
 
     # Enqueue fulfillment job for paid checkout sessions
-    if event_type == "checkout.session.completed":
+    if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
         _enqueue_fulfillment(event, obj)
 
     _append_gc_ledger(event, obj)
@@ -535,33 +549,66 @@ async def _handle_subscription_event(event_type: str, obj: dict) -> None:
 
 
 def _enqueue_fulfillment(event: dict, obj: dict) -> None:
-    """Create a FulfillmentJob row, skipping duplicates (idempotent)."""
-    event_id = event.get("id", "unknown")
-    # Server-side plan from Stripe metadata — not from untrusted client input
-    metadata = obj.get("metadata") or {}
-    plan = metadata.get("garcar_plan", "")
-
-    # Product allow-list gate before enqueueing
-    if plan and plan not in OFFER_CATALOG:
-        logger.warning('"fulfillment_unknown_plan | plan=%s | event_id=%s"', plan, event_id)
+    """Queue only a provider-verified, exact-price, paid checkout once."""
+    event_id = event.get("id")
+    checkout_session_id = obj.get("id")
+    if (not isinstance(event_id, str) or not event_id.startswith("evt_") or
+            not isinstance(checkout_session_id, str) or
+            not checkout_session_id.startswith("cs_") or
+            event.get("livemode") is not get_settings().is_production() or
+            obj.get("payment_status") != "paid"):
+        logger.warning('"fulfillment_withheld_unpaid_or_invalid_event"')
         return
 
-    customer_email = (
-        (obj.get("customer_details") or {}).get("email")
-        or obj.get("customer_email")
-        or ""
-    )
-    checkout_session_id = obj.get("id", "")
+    metadata = obj.get("metadata") or {}
+    plan = metadata.get("garcar_plan") if isinstance(metadata, dict) else None
+    if not plan:
+        # Payment Link Checkout Sessions may not inherit product metadata.
+        # Accept only one exact known digital link, never guess a SKU.
+        matches = [key for key, offer in OFFER_CATALOG.items()
+                   if offer.get("payment_link_id") and
+                   offer["payment_link_id"] == obj.get("payment_link")]
+        if len(matches) != 1:
+            logger.warning('"fulfillment_withheld_unknown_payment_link"')
+            return
+        plan = matches[0]
+    offer = OFFER_CATALOG.get(plan)
+    if (not offer or offer.get("mode") != "payment" or
+            not offer.get("price_id") or
+            (not offer.get("payment_link_id") and obj.get("payment_link")) or
+            (offer.get("payment_link_id") and
+             obj.get("payment_link") != offer["payment_link_id"])):
+        logger.warning('"fulfillment_withheld_unknown_plan_or_price"')
+        return
+    customer_email = ((obj.get("customer_details") or {}).get("email") or
+                      obj.get("customer_email") or "")
+    if not isinstance(customer_email, str) or not customer_email.strip():
+        logger.warning('"fulfillment_withheld_missing_buyer"')
+        return
+    try:
+        verified_paid_receipt(
+            stripe, checkout_session_id, offer["price_id"], customer_email,
+            payment_link_id=offer.get("payment_link_id"),
+            require_live=get_settings().is_production(),
+        )
+        if offer.get("payment_link_id"):
+            # Never enqueue a customer email for a missing/corrupt asset.
+            verified_asset_bytes(plan, asset_catalog())
+    except ValueError:
+        logger.warning('"fulfillment_withheld_provider_or_asset_mismatch"')
+        return
+    except Exception as exc:
+        logger.warning('"fulfillment_provider_read_unavailable | %s"', type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Payment verification unavailable") from exc
 
     db = SessionLocal()
     try:
-        job = FulfillmentJob(
+        db.add(FulfillmentJob(
             stripe_event_id=event_id,
             checkout_session_id=checkout_session_id,
             plan=plan,
-            customer_email=customer_email,
-        )
-        db.add(job)
+            customer_email=customer_email.strip().lower(),
+        ))
         db.commit()
         logger.info('"fulfillment_job_enqueued | event_id=%s | plan=%s"', event_id, plan)
     except IntegrityError:
@@ -582,44 +629,58 @@ def download(
     sig: str = Query(...),
     sv: str = Query(default="v1"),
 ):
-    """
-    Issues a short-lived asset delivery response.
-
-    Verifies:
-    1. HMAC signature and expiry.
-    2. Plan is in the product allow-list.
-    3. A DownloadEntitlement exists for this email + event_id.
-    """
+    """Deliver only an intact private ZIP after an independently paid receipt."""
     if not verify_download_token(plan, email, event_id, expires, sig, sv):
         raise HTTPException(status_code=403, detail="Invalid or expired download link")
 
-    # Product allow-list check
-    offer = OFFER_CATALOG.get(plan)
-    if not offer:
-        raise HTTPException(status_code=404, detail="Product not found")
+    manifest = asset_catalog()
+    item = manifest.get(plan)
+    if not item or plan not in OFFER_CATALOG:
+        # Do not turn a service checkout into a product download.
+        raise HTTPException(status_code=404, detail="Digital product is not available")
 
-    # Entitlement check
     db = SessionLocal()
     try:
-        entitlement = (
-            db.query(DownloadEntitlement)
-            .filter_by(customer_email=email, stripe_event_id=event_id, plan=plan)
-            .first()
-        )
+        entitlement = db.query(DownloadEntitlement).filter_by(
+            customer_email=email, stripe_event_id=event_id, plan=plan,
+        ).first()
+        job = db.query(FulfillmentJob).filter_by(
+            stripe_event_id=event_id, plan=plan,
+        ).first()
+        session_id = job.checkout_session_id if job else None
     finally:
         db.close()
+    if not entitlement or not session_id:
+        raise HTTPException(status_code=403, detail="No paid entitlement for this download")
 
-    if not entitlement:
-        raise HTTPException(status_code=403, detail="No entitlement found for this download")
+    try:
+        verified_paid_receipt(
+            stripe, session_id, item["price_id"], email,
+            payment_link_id=item["payment_link_id"],
+            require_live=get_settings().is_production(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Paid entitlement is no longer valid") from exc
+    except Exception as exc:
+        logger.warning('"download_provider_read_unavailable | %s"', type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Payment verification unavailable") from exc
 
-    logger.info('"download_served | plan=%s | email_hash=%s"', plan, hash(email))
-    # In a real deployment, return a RedirectResponse to a pre-signed S3/R2 URL.
-    return {
-        "ok": True,
-        "plan": plan,
-        "offer": offer["name"],
-        "message": "Entitlement verified. Asset delivery would redirect here in production.",
-    }
+    try:
+        data, filename = verified_asset_bytes(plan, manifest)
+    except (OSError, ValueError) as exc:
+        logger.warning('"download_asset_unavailable | %s"', type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Private digital asset unavailable") from exc
+
+    logger.info('"private_paid_download_verified | plan=%s | event_id=%s"', plan, event_id)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ── MRR endpoint ──────────────────────────────────────────────────────────────
