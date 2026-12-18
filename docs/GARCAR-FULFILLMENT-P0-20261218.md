@@ -5,28 +5,28 @@ not an approval to merge, deploy, change Stripe, send mail, upload buyer assets,
 
 ## Verified defects and changed paths
 
-- \`app/main.py\`: signed checkout events no longer enqueue fulfillment on blank/unknown
+- `app/main.py`: signed checkout events no longer enqueue fulfillment on blank/unknown
   plan, absent buyer, unpaid status, wrong account mode or unverified price. Exact
   provider Session + one Price + PaymentIntent + Charge are fetched read-only.
-- Digital Payment Link sessions without \`garcar_plan\` metadata resolve **only** by a
+- Digital Payment Link sessions without `garcar_plan` metadata resolve **only** by a
   unique, explicitly configured Payment Link ID; a link match alone is insufficient.
-- \`app/worker.py\` and \`app/e2e_worker.py\`: no download entitlement, email or
+- `app/worker.py` and `app/e2e_worker.py`: no download entitlement, email or
   integration call on an unpaid, mismatched or unavailable digital asset.
-- \`/download\`: no more JSON success placeholder. Requires valid unexpired HMAC,
+- `/download`: no more JSON success placeholder. Requires valid unexpired HMAC,
   matching local entitlement **and** matching fulfillment job, refreshed paid Stripe
   receipt (including no refund or dispute), and private SHA-256-pinned asset.
-  Returns actual ZIP bytes with \`no-store\`/attachment headers, or fails closed.
+  Returns actual ZIP bytes with `no-store`/attachment headers, or fails closed.
 - Missing/corrupt private digital asset returns an error rather than silently
   acknowledging a signed paid webhook with no fulfillment.
 
 ## Configuration and release gate
 
-Digital delivery is **disabled** when \`GARCAR_PAID_ASSETS_JSON\` is absent.
+Digital delivery is **disabled** when `GARCAR_PAID_ASSETS_JSON` is absent.
 Only a trusted operator may set it on an authorized runtime. Map each intended
 plan to a JSON object containing all of:
-\`name\`, \`price_id\`, \`payment_link_id\`, \`filename\`, and \`sha256\`.
-\`filename\` must be one basename ending in \`.zip\`; the file must reside inside
-the private, nonpublic \`GARCAR_PRIVATE_ASSET_DIR\` mount. No keys, ZIPs, emails,
+`name`, `price_id`, `payment_link_id`, `filename`, and `sha256`.
+`filename` must be one basename ending in `.zip`; the file must reside inside
+the private, nonpublic `GARCAR_PRIVATE_ASSET_DIR` mount. No keys, ZIPs, emails,
 buyer records or environment values are committed.
 
 The existing five non-digital catalog SKUs do **not** become downloadable
@@ -43,7 +43,7 @@ denied rather than guessed. All provider lookups are read-only.
 
 ## Test receipts and remaining work
 
-- Local, no-network: \`PYTHONPATH=. pytest -q tests/test_paid_delivery_p0.py\`
+- Local, no-network: `PYTHONPATH=. pytest -q tests/test_paid_delivery_p0.py`
   **26 passed**, using mock Stripe objects and synthetic test ZIP bytes.
 - Recheck checked-in module and test source blob SHA against the locally tested
   copies before trusting this evidence.
