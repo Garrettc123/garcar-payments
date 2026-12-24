@@ -62,7 +62,7 @@ class ResendEmailAdapter(EmailAdapter):
             f"<p>This link expires in {expires_in_hours} hour(s).</p>"
             f"<p>— Garcar Enterprise</p>"
         )
-        self._resend.Emails.send(
+        response = self._resend.Emails.send(
             {
                 "from": self._from,
                 "to": to,
@@ -70,6 +70,11 @@ class ResendEmailAdapter(EmailAdapter):
                 "html": html,
             }
         )
+        # Returning from a provider call is not sufficient to mark a job sent:
+        # require a concrete provider message identifier before acknowledging.
+        message_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise RuntimeError("Resend did not acknowledge an email message")
 
 
 class FakeEmailAdapter(EmailAdapter):
@@ -104,21 +109,17 @@ _adapter: Optional[EmailAdapter] = None
 
 def get_email_adapter() -> EmailAdapter:
     global _adapter
-    if _adapter is None:
-        from app.settings import get_settings  # noqa: PLC0415
+    from app.settings import get_settings  # noqa: PLC0415
 
-        s = get_settings()
+    s = get_settings()
+    if s.is_production():
+        # Never record a sent delivery using a silent in-memory test adapter.
+        if not s.resend_api_key or isinstance(_adapter, FakeEmailAdapter):
+            raise RuntimeError("RESEND_API_KEY and a real email adapter are required in production")
+    if _adapter is None:
         if s.resend_api_key:
             _adapter = ResendEmailAdapter(s.resend_api_key, s.email_from)
         else:
-            # Fall back to no-op test adapter; warn in production
-            if s.is_production():
-                import sys
-
-                print(
-                    "[WARN] RESEND_API_KEY not set — email delivery disabled in production!",
-                    file=sys.stderr,
-                )
             _adapter = FakeEmailAdapter()
     return _adapter
 

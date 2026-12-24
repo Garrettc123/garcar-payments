@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db import DownloadEntitlement, FulfillmentJob, IntegrationAction, JOB_STATUS_DEAD, JOB_STATUS_DONE, JOB_STATUS_FAILED, JOB_STATUS_PENDING, JOB_STATUS_PROCESSING, SessionLocal
 from app.download import build_signed_download_url
+from app.settings import get_settings
 from app.email_adapter import get_email_adapter
 from app.integrations import HubSpotContact, asana_create_onboarding, hubspot_find_contact, hubspot_link_contact, linear_create_incident, notion_log_event, supabase_upsert_entitlement
 
@@ -93,6 +94,10 @@ def process_job(db: Session, job: FulfillmentJob) -> None:
     stage = "stripe_verification"
     try:
         session = stripe.checkout.Session.retrieve(job.checkout_session_id)
+        from app.payment_security import live_paid_checkout
+        from app.settings import get_settings
+        if get_settings().is_production() and not live_paid_checkout(session, job.checkout_session_id, job.plan):
+            raise ValueError("Live paid checkout identity or plan verification failed")
         if session.payment_status not in ("paid", "no_payment_required"):
             raise ValueError(f"payment_status={session.payment_status!r} is not paid")
         customer_id = session.get("customer") or ""
@@ -184,6 +189,12 @@ def process_job(db: Session, job: FulfillmentJob) -> None:
 
 
 def run_once(max_jobs: int = 25) -> int:
+    settings = get_settings()
+    if settings.is_production() and settings.validate_for_production():
+        # Do not claim or mutate queued jobs when any required provider or
+        # durable persistence configuration is absent.
+        logger.warning("fulfillment_worker_paused: production configuration incomplete")
+        return 0
     db = SessionLocal()
     count = 0
     try:

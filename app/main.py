@@ -34,6 +34,7 @@ from app.settings import get_settings, assert_production_ready
 from app.download import verify_download_token
 from app.api_key_auth import require_admin_key
 from app.stripe_sig import SignatureError, parse_verified_event
+from app.payment_security import live_paid_checkout
 
 # ── Structured logging ───────────────────────────────────────────────────────
 logging.basicConfig(
@@ -75,34 +76,39 @@ async def notify_slack(message: str) -> None:
 # can be overridden per-environment without editing code.
 def _build_offer_catalog() -> dict[str, dict[str, Optional[str]]]:
     s = get_settings()
+
+    def configured_price(configured: str, development_default: str) -> str:
+        # Never silently sell a developer fallback price in a production runtime.
+        return configured or (development_default if not s.is_production() else "")
+
     return {
         "audit": {
             "name": "Operational Audit",
-            "price_id": s.stripe_price_audit or "price_1TGmo7FKGbk21LK5szrPJkRl",
+            "price_id": configured_price(s.stripe_price_audit, "price_1TGmo7FKGbk21LK5szrPJkRl"),
             "mode": "payment",
             "description": "$197 lead-leak / missed-call operational audit",
         },
         "dealdesk": {
             "name": "AI Deal Desk Setup",
-            "price_id": s.stripe_price_dealdesk or "price_1T6lv3FKGbk21LK5J6HCIw2E",
+            "price_id": configured_price(s.stripe_price_dealdesk, "price_1T6lv3FKGbk21LK5J6HCIw2E"),
             "mode": "payment",
             "description": "$497 AI call-handling + CRM setup package",
         },
         "starter": {
             "name": "Starter Automation Subscription",
-            "price_id": s.stripe_price_starter or "price_1TlkwBFKGbk21LK5ZrbIlV6t",
+            "price_id": configured_price(s.stripe_price_starter, "price_1TlkwBFKGbk21LK5ZrbIlV6t"),
             "mode": "subscription",
             "description": "Starter recurring automation plan",
         },
         "pro": {
             "name": "Pro Automation Subscription",
-            "price_id": s.stripe_price_pro or "price_1TlkwBFKGbk21LK5egwCuCru",
+            "price_id": configured_price(s.stripe_price_pro, "price_1TlkwBFKGbk21LK5egwCuCru"),
             "mode": "subscription",
             "description": "Professional recurring automation plan",
         },
         "agency": {
             "name": "Agency Automation Subscription",
-            "price_id": s.stripe_price_agency or "price_1TIeAJFKGbk21LK5emYRdFRm",
+            "price_id": configured_price(s.stripe_price_agency, "price_1TIeAJFKGbk21LK5emYRdFRm"),
             "mode": "subscription",
             "description": "Agency / managed automation recurring plan",
         },
@@ -250,18 +256,27 @@ def readyz():
 
     if not s.stripe_secret_key:
         issues.append("STRIPE_SECRET_KEY not set")
-
+    if s.is_production():
+        # Readiness must not be inferred from a liveness response or local SQLite.
+        issues.extend(s.validate_for_production())
+        from app.db import engine
+        if engine.url.get_backend_name() != "postgresql":
+            issues.append("DATABASE_URL does not use running PostgreSQL engine")
     try:
-        db = SessionLocal()
-        db.execute(__import__("sqlalchemy").text("SELECT 1"))
-        db.close()
+        with SessionLocal() as db:
+            db.execute(__import__("sqlalchemy").text("SELECT 1"))
     except Exception as exc:
         issues.append(f"DB unreachable: {type(exc).__name__}")
 
     if issues:
-        raise HTTPException(status_code=503, detail={"ready": False, "issues": issues})
+        # Do not disclose infrastructure configuration details to unauthenticated callers.
+        logger.warning('"payments_readiness_blocked | missing_or_unready_count=%d"', len(issues))
+        raise HTTPException(status_code=503, detail={"ready": False})
 
-    return {"ready": True, "service": "garcar-payments"}
+    from app.db import engine
+    return {"ready": True, "service": "garcar-payments",
+            "environment": "production" if s.is_production() else s.environment.lower(),
+            "database_backend": engine.url.get_backend_name()}
 
 
 @app.get("/health")
@@ -306,6 +321,11 @@ async def create_checkout_session(
 
     if not checkout.email or "@" not in checkout.email:
         raise HTTPException(status_code=400, detail="A valid email is required")
+
+    # A partially configured production runtime must not initiate chargeable sessions.
+    settings = get_settings()
+    if settings.is_production() and settings.validate_for_production():
+        raise HTTPException(status_code=503, detail="Production checkout is not ready")
 
     # Product allow-list gate
     offer = OFFER_CATALOG.get(checkout.plan)
@@ -356,6 +376,11 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
     if not secret:
         logger.error('"webhook_not_configured | STRIPE_WEBHOOK_SECRET is not set"')
         raise HTTPException(status_code=503, detail="Webhook not configured")
+    # Do not accept a paid event into non-durable/partially configured production
+    # persistence, even when its Stripe signature would otherwise verify.
+    configuration = get_settings()
+    if getattr(configuration, "is_production", lambda: False)() and configuration.validate_for_production():
+        raise HTTPException(status_code=503, detail="Production fulfillment is not ready")
     if not sig:
         raise HTTPException(status_code=400, detail="Missing Stripe-Signature header")
     # Verify with the repo's stdlib verifier (same Stripe v1 scheme as the edge worker).
@@ -370,9 +395,17 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         logger.warning('"webhook_parse_error"')
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
 
-    event_id = event.get("id", "unknown")
-    event_type = event.get("type", "unknown")
-    obj = event.get("data", {}).get("object", {})
+    event_id = event.get("id")
+    event_type = event.get("type")
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(event_id, str) or not event_id or not isinstance(event_type, str) or not event_type or not isinstance(obj, dict):
+        raise HTTPException(status_code=400, detail="Invalid event structure")
+    production = getattr(configuration, "is_production", lambda: False)()
+    if production and event.get("livemode") is not True:
+        raise HTTPException(status_code=400, detail="Live event required")
+    checkout_event = event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+    checkout_eligible = not production or live_paid_checkout(obj)
 
     # Idempotent event recording
     is_new_event = True
@@ -400,12 +433,12 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
     if is_new_event:
         await _handle_subscription_event(event_type, obj)
 
-    # checkout.session.completed may be UNPAID for delayed methods.
-    # Only a verified paid Checkout Session is eligible for fulfillment.
-    if event_type in (
-        "checkout.session.completed", "checkout.session.async_payment_succeeded"
-    ):
+    # Enqueue fulfillment job for paid checkout sessions
+    if checkout_event and checkout_eligible:
         _enqueue_fulfillment(event, obj)
+
+    if not is_new_event or (checkout_event and not checkout_eligible):
+        return {"received": True, "event_type": event_type}
 
     _append_gc_ledger(event, obj)
 
