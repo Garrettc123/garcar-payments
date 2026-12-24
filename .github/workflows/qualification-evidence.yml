@@ -30,7 +30,7 @@ jobs:
           .ci-venv/bin/pip freeze > evidence/dependencies.txt
           uname -a > evidence/platform.txt
           set +e
-          .ci-venv/bin/python -m pytest tests/ -v --disable-socket --junitxml=evidence/junit.xml > evidence/tests.log 2>&1
+          .ci-venv/bin/python -m pytest tests/ -v --disable-socket --allow-unix-socket --junitxml=evidence/junit.xml > evidence/tests.log 2>&1
           status=$?
           printf '%s\n' "$status" > evidence/exit-code.txt
           (cd evidence && sha256sum *.txt tests.log > SHA256SUMS)
