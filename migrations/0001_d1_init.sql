@@ -37,5 +37,8 @@ CREATE TABLE IF NOT EXISTS download_entitlements (
 );
 
 CREATE INDEX IF NOT EXISTS idx_billing_event_id ON billing_events(event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_fulfillment_checkout_session
+    ON fulfillment_jobs(checkout_session_id)
+    WHERE checkout_session_id IS NOT NULL AND checkout_session_id <> '';
 CREATE INDEX IF NOT EXISTS idx_fulfillment_status ON fulfillment_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_entitlement_email_plan ON download_entitlements(customer_email, plan);

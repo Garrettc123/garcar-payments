@@ -19,6 +19,7 @@ except Exception as exc:
 TRACE_RE = re.compile(r"^gc_(test|stage|live)_([0-9]{8})_([0-9A-HJKMNP-TV-Z]{26})$")
 ALLOWED = {
     "checkout.session.completed",
+    "checkout.session.async_payment_succeeded",
     "invoice.paid",
     "invoice.payment_succeeded",
     "invoice.payment_failed",
@@ -113,4 +114,10 @@ class Default(WorkerEntrypoint):
     async def queue(self, batch):
         from app.edge_queue import process_queued_stripe_event
         for message in batch.messages:
-            await process_queued_stripe_event(message.body, self.env)
+            result = await process_queued_stripe_event(message.body, self.env)
+            # Cloudflare acknowledges messages when queue() completes normally.
+            # Never acknowledge an event until durable D1 persistence succeeds.
+            # msg.retry() preserves other successfully handled batch members.
+            if not result.get("ok") or not result.get("persisted"):
+                print(f"[edge_queue] retry_required reason={result.get('reason', 'unknown')}")
+                message.retry()
