@@ -130,3 +130,72 @@ def test_asset_digest_and_traversal(monkeypatch, tmp_path):
     monkeypatch.setenv("GARCAR_PAID_ASSETS_JSON", json.dumps(manifest))
     with pytest.raises(ValueError):
         asset_catalog()
+
+
+def test_supervisor_entrypoint_imports():
+    # The container starts app.supervisor; a broken worker module stops the whole API.
+    from app.supervisor import main, worker_loop
+    assert callable(main) and callable(worker_loop)
+
+
+def _production_link_webhook(monkeypatch, tmp_path, event_id, session_id, link="plink_ok"):
+    """Post a signed live Payment Link checkout, which carries no garcar_plan metadata."""
+    import app.main as main_module
+    from fastapi.testclient import TestClient
+    from tests.stripe_test_utils import signed_headers
+
+    data = b"private zip bytes"
+    monkeypatch.setenv("GARCAR_PRIVATE_ASSET_DIR", str(tmp_path))
+    monkeypatch.setenv("GARCAR_PAID_ASSETS_JSON", json.dumps({"prompts": {
+        "price_id": "price_ok", "payment_link_id": "plink_ok", "filename": "prompts.zip",
+        "sha256": hashlib.sha256(data).hexdigest(), "name": "Prompts"}}))
+    settings = SimpleNamespace(is_production=lambda: True, validate_for_production=lambda: [],
+                               stripe_webhook_secret="")
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(main_module, "OFFER_CATALOG", {"prompts": {
+        "name": "Prompts", "price_id": "price_ok", "payment_link_id": "plink_ok",
+        "mode": "payment"}})
+    api = stripe_fixture()
+    api.checkout.Session.data.update(id=session_id, payment_link=link)
+    monkeypatch.setattr(main_module, "stripe", api)
+    ledger = []
+    monkeypatch.setattr(main_module, "_append_gc_ledger", lambda e, o: ledger.append(e["id"]))
+    monkeypatch.setattr(main_module, "_emit_dispatch", lambda *a, **k: None)
+    payload = json.dumps({"id": event_id, "type": "checkout.session.completed", "livemode": True,
+                          "data": {"object": api.checkout.Session.data}}).encode()
+    client = TestClient(main_module.app)
+
+    def post():
+        return client.post("/stripe-webhook", content=payload, headers=signed_headers(payload))
+
+    return post, ledger, lambda: (tmp_path / "prompts.zip").write_bytes(data)
+
+
+def _jobs(event_id):
+    from app.db import FulfillmentJob, SessionLocal
+    db = SessionLocal()
+    try:
+        return [job.plan for job in db.query(FulfillmentJob).filter_by(stripe_event_id=event_id)]
+    finally:
+        db.close()
+
+
+def test_production_payment_link_sale_retries_until_asset_ready(monkeypatch, tmp_path):
+    post, ledger, provision = _production_link_webhook(
+        monkeypatch, tmp_path, "evt_link_retry", "cs_link_retry")
+    assert post().status_code == 503
+    assert _jobs("evt_link_retry") == [] and ledger == []
+    provision()
+    assert post().status_code == 200
+    assert _jobs("evt_link_retry") == ["prompts"] and ledger == ["evt_link_retry"]
+    # A further duplicate delivery changes nothing.
+    assert post().status_code == 200
+    assert _jobs("evt_link_retry") == ["prompts"] and ledger == ["evt_link_retry"]
+
+
+def test_production_unknown_payment_link_is_not_queued(monkeypatch, tmp_path):
+    post, ledger, provision = _production_link_webhook(
+        monkeypatch, tmp_path, "evt_link_unknown", "cs_link_unknown", link="plink_other")
+    provision()
+    assert post().status_code == 200
+    assert _jobs("evt_link_unknown") == [] and ledger == []

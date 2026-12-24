@@ -35,6 +35,7 @@ from app.download import verify_download_token
 from app.paid_delivery import asset_catalog, verified_asset_bytes, verified_paid_receipt
 from app.api_key_auth import require_admin_key
 from app.stripe_sig import SignatureError, parse_verified_event
+from app.payment_security import live_paid_checkout
 
 # ── Structured logging ───────────────────────────────────────────────────────
 logging.basicConfig(
@@ -408,9 +409,21 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         logger.warning('"webhook_parse_error"')
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
 
-    event_id = event.get("id", "unknown")
-    event_type = event.get("type", "unknown")
-    obj = event.get("data", {}).get("object", {})
+    event_id = event.get("id")
+    event_type = event.get("type")
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(event_id, str) or not event_id or not isinstance(event_type, str) or not event_type or not isinstance(obj, dict):
+        raise HTTPException(status_code=400, detail="Invalid event structure")
+    production = getattr(configuration, "is_production", lambda: False)()
+    if production and event.get("livemode") is not True:
+        raise HTTPException(status_code=400, detail="Live event required")
+    checkout_event = event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+    # Payment Link sessions carry no garcar_plan metadata, so resolve the plan from
+    # the exact configured link before applying the live-payment policy.
+    checkout_eligible = not production or live_paid_checkout(
+        {**obj, "metadata": {"garcar_plan": _checkout_plan(obj)}}
+    )
 
     # Idempotent event recording
     is_new_event = True
@@ -439,8 +452,14 @@ async def stripe_webhook(request: Request, background: BackgroundTasks):
         await _handle_subscription_event(event_type, obj)
 
     # Enqueue fulfillment job for paid checkout sessions
-    if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
-        _enqueue_fulfillment(event, obj)
+    newly_queued = False
+    if checkout_event and checkout_eligible:
+        newly_queued = _enqueue_fulfillment(event, obj)
+
+    # A first delivery that ended in 503 already recorded its event, so the Stripe retry
+    # that finally queues the job must still reach the ledger and dispatch below.
+    if not (is_new_event or newly_queued) or (checkout_event and not checkout_eligible):
+        return {"received": True, "event_type": event_type}
 
     _append_gc_ledger(event, obj)
 
@@ -548,8 +567,23 @@ async def _handle_subscription_event(event_type: str, obj: dict) -> None:
         )
 
 
-def _enqueue_fulfillment(event: dict, obj: dict) -> None:
-    """Queue only a provider-verified, exact-price, paid checkout once."""
+def _checkout_plan(obj: dict) -> Optional[str]:
+    """Plan from server-set metadata, else the one exact configured Payment Link."""
+    metadata = obj.get("metadata")
+    plan = metadata.get("garcar_plan") if isinstance(metadata, dict) else None
+    if plan:
+        return plan
+    link = obj.get("payment_link")
+    matches = [key for key, offer in OFFER_CATALOG.items()
+               if link and offer.get("payment_link_id") == link]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _enqueue_fulfillment(event: dict, obj: dict) -> bool:
+    """Queue only a provider-verified, exact-price, paid checkout once.
+
+    Returns True only when this call created the job.
+    """
     event_id = event.get("id")
     checkout_session_id = obj.get("id")
     if (not isinstance(event_id, str) or not event_id.startswith("evt_") or
@@ -558,20 +592,12 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
             event.get("livemode") is not get_settings().is_production() or
             obj.get("payment_status") != "paid"):
         logger.warning('"fulfillment_withheld_unpaid_or_invalid_event"')
-        return
+        return False
 
-    metadata = obj.get("metadata") or {}
-    plan = metadata.get("garcar_plan") if isinstance(metadata, dict) else None
+    plan = _checkout_plan(obj)
     if not plan:
-        # Payment Link Checkout Sessions may not inherit product metadata.
-        # Accept only one exact known digital link, never guess a SKU.
-        matches = [key for key, offer in OFFER_CATALOG.items()
-                   if offer.get("payment_link_id") and
-                   offer["payment_link_id"] == obj.get("payment_link")]
-        if len(matches) != 1:
-            logger.warning('"fulfillment_withheld_unknown_payment_link"')
-            return
-        plan = matches[0]
+        logger.warning('"fulfillment_withheld_unknown_payment_link"')
+        return False
     offer = OFFER_CATALOG.get(plan)
     if (not offer or offer.get("mode") != "payment" or
             not offer.get("price_id") or
@@ -579,12 +605,12 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
             (offer.get("payment_link_id") and
              obj.get("payment_link") != offer["payment_link_id"])):
         logger.warning('"fulfillment_withheld_unknown_plan_or_price"')
-        return
+        return False
     customer_email = ((obj.get("customer_details") or {}).get("email") or
                       obj.get("customer_email") or "")
     if not isinstance(customer_email, str) or not customer_email.strip():
         logger.warning('"fulfillment_withheld_missing_buyer"')
-        return
+        return False
     try:
         verified_paid_receipt(
             stripe, checkout_session_id, offer["price_id"], customer_email,
@@ -593,7 +619,7 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
         )
     except ValueError:
         logger.warning('"fulfillment_withheld_provider_or_asset_mismatch"')
-        return
+        return False
     except Exception as exc:
         logger.warning('"fulfillment_provider_read_unavailable | %s"', type(exc).__name__)
         raise HTTPException(status_code=503, detail="Payment verification unavailable") from exc
@@ -617,9 +643,11 @@ def _enqueue_fulfillment(event: dict, obj: dict) -> None:
         ))
         db.commit()
         logger.info('"fulfillment_job_enqueued | event_id=%s | plan=%s"', event_id, plan)
+        return True
     except IntegrityError:
         db.rollback()
         logger.info('"fulfillment_job_duplicate | event_id=%s"', event_id)
+        return False
     finally:
         db.close()
 
