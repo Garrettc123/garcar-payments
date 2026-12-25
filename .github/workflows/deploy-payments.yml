@@ -1,21 +1,26 @@
-# This workflow is a read-only preflight, NOT a deployment.
+# Source validation only. This file deliberately does not report or trigger a deployment.
 # The approved production release entry point is .github/workflows/deploy.yml.
-name: Payment API Release Preflight (No Deployment)
+name: Payment API Validation (not deployment)
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'tests/**'
+      - '.github/workflows/deploy-payments.yml'
   push:
     branches: [main]
     paths:
       - 'app/**'
-      - 'requirements.txt'
+      - 'tests/**'
       - '.github/workflows/deploy-payments.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  verify:
+  payment-safety:
     name: Validate payment service source, no deployment
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -26,7 +31,7 @@ jobs:
           python-version: '3.12'
       - name: Install pinned test dependencies
         run: python -m pip install -r requirements.txt -r requirements-test.txt
-      - name: Run actual service tests
+      - name: Regression suite (no real payments or remote calls)
         env:
           DATABASE_URL: 'sqlite:///:memory:'
           STRIPE_SECRET_KEY: sk_test_placeholder
@@ -36,6 +41,8 @@ jobs:
           STRIPE_PRICE_MARS_STARTER: price_mars_starter_test
           STRIPE_PRICE_MARS_PROFESSIONAL: price_mars_pro_test
         run: python -m pytest tests/ -q --tb=short
+      - name: Compile payment modules
+        run: python -m compileall -q app
       - name: Record release boundary
         run: |
           echo "::notice::Code tests passed. NO Railway deployment occurred in this workflow."

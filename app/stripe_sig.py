@@ -75,9 +75,21 @@ def verify_header(
 
 
 def parse_verified_event(
-    payload: str, header: str, secret: str, *, reference_time: float | None = None
+    payload: str,
+    header: str,
+    secret: str,
+    tolerance: int = DEFAULT_TOLERANCE,
+    *,
+    reference_time: float | None = None,
 ) -> dict:
-    verify_header(payload, header, secret, reference_time=reference_time)
+    """Verify signature freshness, then parse. tolerance=0 is rejected.
+
+    Queue consumers pass the authenticated ingress time as reference_time so a
+    delayed delivery can still be checked without disabling replay protection.
+    """
+    verify_header(
+        payload, header, secret, tolerance=tolerance, reference_time=reference_time,
+    )
     try:
         event = json.loads(payload)
     except json.JSONDecodeError as exc:
