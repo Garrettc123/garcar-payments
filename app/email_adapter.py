@@ -50,6 +50,11 @@ class ResendEmailAdapter(EmailAdapter):
                 "html": html,
             }
         )
+        # Returning from a provider call is not sufficient to mark a job sent:
+        # require a concrete provider message identifier before acknowledging.
+        message_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise RuntimeError("Resend did not acknowledge an email message")
 
         message_id = response.get("id") if isinstance(response, dict) else None
         if not isinstance(message_id, str) or not message_id.strip():
@@ -63,10 +68,15 @@ _adapter: Optional[EmailAdapter] = None
 
 def get_email_adapter() -> EmailAdapter:
     global _adapter
-    if _adapter is None:
-        from app.settings import get_settings  # noqa: PLC0415
+    from app.settings import get_settings  # noqa: PLC0415
 
-        s = get_settings()
+    s = get_settings()
+    if s.is_production() and not s.resend_api_key:
+        # Never record a sent delivery without a real provider credential.
+        raise RuntimeError("RESEND_API_KEY and a real email adapter are required in production")
+    if _adapter is None:
+        # ResendEmailAdapter rejects an empty key. Do not substitute an
+        # in-memory adapter that would acknowledge an unsent delivery.
         _adapter = ResendEmailAdapter(s.resend_api_key, s.email_from)
     return _adapter
 

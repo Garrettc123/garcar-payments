@@ -71,6 +71,11 @@ def process_one(db: Session, job: FulfillmentJob) -> None:
         session = stripe.checkout.Session.retrieve(job.checkout_session_id)
         # Paid status alone is insufficient: bind the Stripe Session ID and
         # authenticated Stripe metadata to the exact queued job and offer.
+        # no_payment_required is not a paid checkout and must not fulfill.
+        from app.payment_security import live_paid_checkout
+        from app.settings import get_settings
+        if get_settings().is_production() and not live_paid_checkout(session, job.checkout_session_id, job.plan):
+            raise ValueError("Live paid checkout identity or plan verification failed")
         catalog = _get_offer_catalog()
         validate_fulfillment_session(
             session, job.checkout_session_id, job.plan, catalog

@@ -1,0 +1,45 @@
+name: Payment regression evidence
+on:
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - '.github/workflows/qualification-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/pip install -r requirements.txt pytest pytest-socket
+      - name: Run offline regression and record evidence
+        shell: bash
+        run: |
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          .ci-venv/bin/python --version > evidence/python.txt
+          .ci-venv/bin/pip freeze > evidence/dependencies.txt
+          uname -a > evidence/platform.txt
+          set +e
+          .ci-venv/bin/python -m pytest tests/ -v --disable-socket --allow-unix-socket --junitxml=evidence/junit.xml > evidence/tests.log 2>&1
+          status=$?
+          printf '%s\n' "$status" > evidence/exit-code.txt
+          (cd evidence && sha256sum *.txt tests.log > SHA256SUMS)
+          exit "$status"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: payments-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 14
+          if-no-files-found: error

@@ -8,11 +8,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
-from fastapi.responses import JSONResponse
 import logging
 
-from integrations.stripe_handler import handle_stripe_webhook
-from integrations.shopify_handler import handle_shopify_webhook
+from app.stripe_sig import parse_verified_event
+from app.payment_security import valid_shopify_signature
 from app.api_key_auth import require_admin_key
 
 logging.basicConfig(
@@ -113,37 +112,29 @@ async def stripe_webhook(
     if not stripe_signature:
         raise HTTPException(status_code=400, detail="Missing Stripe-Signature header")
     try:
-        result = handle_stripe_webhook(payload, stripe_signature)
-        _counters["stripe_webhooks"] += 1
-        _counters["requests_total"] += 1
-        _record_event("garcar.garcar-payments.stripe_webhook", "stripe", {"ok": True})
-        return JSONResponse(content=result)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error(f"Stripe webhook error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal error")
+        parse_verified_event(payload.decode("utf-8"), stripe_signature,
+                             os.environ["STRIPE_WEBHOOK_SECRET"].strip())
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid webhook")
+    # Legacy ingress bypassed the durable fulfillment queue.
+    raise HTTPException(status_code=503, detail="Use the approved payment ingress")
 
 
 @app.post("/webhooks/shopify")
 async def shopify_webhook(
     request: Request,
-    x_shopify_topic: str = Header(None, alias="X-Shopify-Topic")
+    x_shopify_hmac_sha256: str = Header(None, alias="X-Shopify-Hmac-Sha256"),
 ):
-    payload = await request.json()
-    topic = x_shopify_topic or "unknown"
-    try:
-        handle_shopify_webhook(payload, topic)
-        _counters["shopify_webhooks"] += 1
-        _counters["requests_total"] += 1
-        _record_event("garcar.garcar-payments.shopify_webhook", "shopify", {"topic": topic})
-        return JSONResponse(content={"status": "processed", "topic": topic})
-    except Exception as e:
-        logger.error(f"Shopify webhook error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal error")
+    secret = os.getenv("SHOPIFY_WEBHOOK_SECRET", "")
+    if not secret.strip():
+        raise HTTPException(status_code=503, detail="Webhook not configured")
+    if not valid_shopify_signature(await request.body(), x_shopify_hmac_sha256, secret):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    # No durable Shopify consumer exists here. Do not acknowledge or fulfill.
+    raise HTTPException(status_code=503, detail="Shopify fulfillment not enabled")
 
 
-@app.get("/integrations/status")
+@app.get("/integrations/status", dependencies=[Depends(require_admin_key)])
 async def integration_status():
     """Quick check of which env vars are configured."""
     import os
