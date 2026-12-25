@@ -1,51 +1,25 @@
-# The historic push-to-main path called a reusable production pipeline.
-# Manual-only invocation avoids surprise deployments from a safety patch.
-name: Garcar Pipeline (manual release)
+# The prior workflow referenced a nonexistent garcar-control-plane reusable
+# garcar-deploy.yml and provided an empty Railway service id. It could never
+# prove a production release. This is a MANUAL read-only post-deploy check.
+# The real approved deployment remains .github/workflows/deploy.yml.
+name: Garcar Payments Post-Deploy Readiness (Manual)
 
 on:
   workflow_dispatch:
-    inputs:
-      environment:
-        description: Destination after operator review
-        required: true
-        default: staging
-        type: choice
-        options: [staging, preview, production]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  production-approval:
-    if: ${{ inputs.environment == 'production' }}
+  readiness:
     runs-on: ubuntu-latest
-    environment: production
-    permissions:
-      contents: read
+    timeout-minutes: 5
     steps:
-      - name: Approval checkpoint
-        run: echo "GitHub production environment gate completed; no deployment executed here"
-
-  pipeline:
-    needs: production-approval
-    if: ${{ always() && (inputs.environment != 'production' || needs.production-approval.result == 'success') }}
-    permissions:
-      contents: read
-    uses: Garrettc123/garcar-control-plane/.github/workflows/garcar-deploy.yml@main
-    with:
-      service_name: garcar-payments
-      environment: ${{ inputs.environment }}
-      railway_service_id: ""
-      deploy_edge_function: ""
-      run_schema_migration: false
-      notify_atlas: true
-    secrets:
-      RAILWAY_TOKEN:         ${{ secrets.RAILWAY_TOKEN }}
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_PROJECT_ID:   ${{ secrets.SUPABASE_PROJECT_ID }}
-      SUPABASE_DB_URL:       ${{ secrets.SUPABASE_DB_URL }}
-      ATLAS_INGEST_URL:      ${{ secrets.ATLAS_INGEST_URL }}
-      ATLAS_API_KEY:         ${{ secrets.ATLAS_API_KEY }}
-      ECR_REGISTRY:          ${{ secrets.ECR_REGISTRY }}
-      AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_REGION:            ${{ secrets.AWS_REGION }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify probe contract
+        run: python3 -m unittest discover -s tests -p 'test_payments_release_probe.py' -v
+      - name: Inspect explicitly configured production application (no deployment)
+        env:
+          GARCAR_PAYMENTS_URL: ${{ secrets.GARCAR_PAYMENTS_URL }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: python3 scripts/payments_release_probe.py
